@@ -229,6 +229,39 @@ static class Tests
             Check("單掌、雙掌 WAV 分別內嵌且可預載", one.IsLoadCompleted && two.IsLoadCompleted && one.Stream.Length > 44 && two.Stream.Length > one.Stream.Length);
     }
 
+    // 從建好的 Windows 游標讀回點擊位置，確認它就是毛線尖端，而且圖案沒有被切掉
+    static void CheckPointer()
+    {
+        int[] menu = (int[])Pointer.Menu.Clone(); Array.Sort(menu);
+        bool ids = menu.Length == Pointer.Names.Length;
+        for (int i = 0; ids && i < menu.Length; i++) ids = menu[i] == i;
+        Check("標記編號與舊設定檔相容，選單列出每一種", ids && Pointer.Dot == 0 && Pointer.Paw == 1 && Pointer.Original == 2);
+
+        foreach (float k in new float[] { 1, 1.25f, 1.5f, 1.75f, 2, 2.5f, 3 })
+        {
+            bool tip = true, first = true, whole = true;
+            for (int link = 0; link < 2; link++)
+            {
+                IntPtr cur = Pointer.Create(Pointer.Yarn, link == 1, k);
+                Native.ICONINFO info; bool read = Native.GetIconInfo(cur, out info);
+                Native.DeleteObject(info.Color); Native.DeleteObject(info.Mask); Native.DestroyCursor(cur);
+                using (Bitmap b = Pointer.Draw(Pointer.Yarn, link == 1, k))
+                {
+                    tip &= read && !info.Icon && IsYarn(b.GetPixel(info.HotX, info.HotY));
+                    for (int y = 0; y < b.Height; y++)
+                        for (int x = 0; x < b.Width; x++)
+                        {
+                            Color c = b.GetPixel(x, y);
+                            if (IsYarn(c)) first &= x >= info.HotX - k && x + y >= info.HotX + info.HotY - 1.5f * k;
+                            if (x == 0 || y == 0 || x == b.Width - 1 || y == b.Height - 1) whole &= c.A == 0;
+                        }
+                }
+            }
+            Check("毛線球 " + (int)(k * 100) + "%：點擊位置就是線尾尖端，圖案完整", tip && first && whole);
+        }
+    }
+    static bool IsYarn(Color c) { return c.A > 200 && c.B < 150; } // 排除白邊
+
     static void CheckCoats(string dir)
     {
         string[] names = { "黑貓", "橘虎斑", "灰虎斑", "白貓", "三花", "金瞳黑貓" };
@@ -284,6 +317,7 @@ static class Tests
         CheckSlip("垂直行走", 0, 100, 45);
         CheckSlip("斜向行走", 70.71f, 70.71f, 30);
         CheckPaws();
+        CheckPointer();
         CheckCoats(dir);
         c = New(); Check("剛停下時站著", c.Now == Act.Idle); Still(c, 3); Check("停一下會坐下", c.Now == Act.Sit);
         c = New(); Run(c, 1.2f, 500, 500, 640, 500); Check("慢速走路", c.Now == Act.Walk);

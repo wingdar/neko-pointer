@@ -37,6 +37,8 @@ static class Native
     [DllImport("user32")] public static extern int GetRawInputData(IntPtr h, int cmd, byte[] buf, ref int size, int hdr);
     [DllImport("user32")] public static extern bool RegisterHotKey(IntPtr h, int id, int mod, int vk);
     [DllImport("user32")] public static extern IntPtr CreateIconIndirect(ref ICONINFO i);
+    [DllImport("user32")] public static extern bool GetIconInfo(IntPtr h, out ICONINFO i);
+    [DllImport("user32")] public static extern bool DestroyCursor(IntPtr c);
     [DllImport("user32")] public static extern bool SetSystemCursor(IntPtr c, int id);
     [DllImport("user32")] public static extern bool SystemParametersInfo(int a, int p, IntPtr v, int w);
     [DllImport("gdi32")] public static extern IntPtr CreateBitmap(int w, int h, int planes, int bits, IntPtr data);
@@ -51,30 +53,49 @@ static class Native
     { int x, y; return GetDpiForMonitor(monitor, 0, out x, out y) == 0 ? x / 96f : 1; }
 }
 
-// 直接把「系統游標」換成圓點或腳印，而不是藏起來自己畫：定位零延遲，開始選單上也看得到
+// 直接把「系統游標」換成圓點、腳印或毛線球，而不是藏起來自己畫：定位零延遲，開始選單上也看得到
 static class Pointer
 {
     public static void Restore() { Native.SystemParametersInfo(0x57, 0, IntPtr.Zero, 0); } // SPI_SETCURSORS：重新載入使用者原本的游標
 
-    public static void Apply(bool paw, float scale)
+    // 設定檔以編號儲存標記，新造型只往後加
+    public const int Dot = 0, Paw = 1, Original = 2, Yarn = 3;
+    public static readonly int[] Menu = { Dot, Paw, Yarn, Original };
+    public static readonly string[] Names = { "圓點", "腳印", "保留原本的游標", "毛線球（線尾是點擊位置）" };
+
+    public static void Apply(int marker, float scale)
     {
-        Color ink = Color.FromArgb(36, 36, 43), hot = Color.FromArgb(224, 122, 40);
-        Set(32512, paw, ink, scale); Set(32650, paw, ink, scale); Set(32649, paw, hot, scale); // 一般、背景忙碌、連結
+        Set(32512, marker, false, scale); Set(32650, marker, false, scale); Set(32649, marker, true, scale); // 一般、背景忙碌、連結
     }
 
-    static void Set(int id, bool paw, Color c, float k)
+    // 點擊位置在圖中的像素。圓點和腳印在正中央，毛線球在左上方的線尾。
+    internal static int Hot(int marker, float k) { return marker == Yarn ? (int)Math.Ceiling(3 * k) : Pixels(k) / 2; }
+    internal static int Pixels(float k) { return (int)Math.Ceiling(32 * k); }
+    internal static Bitmap Draw(int marker, bool link, float k)
     {
-        int n = (int)Math.Ceiling(32 * k);
-        using (Bitmap bmp = Make(paw, c, k, n))
+        if (marker == Yarn) return MakeYarn(link ? Color.FromArgb(232, 146, 20) : Color.FromArgb(206, 52, 84), k);
+        return Make(marker == Paw, link ? Color.FromArgb(224, 122, 40) : Color.FromArgb(36, 36, 43), k, Pixels(k));
+    }
+
+    static void Set(int id, int marker, bool link, float k)
+    {
+        IntPtr cur = Create(marker, link, k);
+        if (cur != IntPtr.Zero) Native.SetSystemCursor(cur, id); // 系統會接管並釋放 cur
+    }
+
+    internal static IntPtr Create(int marker, bool link, float k)
+    {
+        int n = Pixels(k);
+        using (Bitmap bmp = Draw(marker, link, k))
         using (Bitmap mask = new Bitmap(n, n, PixelFormat.Format1bppIndexed))
         {
-            Native.ICONINFO ii = new Native.ICONINFO(); ii.HotX = ii.HotY = n / 2;
+            Native.ICONINFO ii = new Native.ICONINFO(); ii.HotX = ii.HotY = Hot(marker, k);
             BitmapData bd = bmp.LockBits(new Rectangle(0, 0, n, n), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             ii.Color = Native.CreateBitmap(n, n, 1, 32, bd.Scan0); bmp.UnlockBits(bd); // 游標要未預乘的 alpha，GetHbitmap 會讓邊緣發黑
             ii.Mask = mask.GetHbitmap();
             IntPtr cur = Native.CreateIconIndirect(ref ii);
-            if (cur != IntPtr.Zero) Native.SetSystemCursor(cur, id); // 系統會接管並釋放 cur
             Native.DeleteObject(ii.Color); Native.DeleteObject(ii.Mask);
+            return cur;
         }
     }
 
@@ -93,6 +114,59 @@ static class Pointer
         }
         return bmp;
     }
+
+    // 原點就是點擊位置：線從這裡彎彎地往右下接到球上。球放在右下方，不遮住要點的東西，也不擋到貓。
+    static Bitmap MakeYarn(Color c, float k)
+    {
+        int n = Pixels(k);
+        RectangleF ball = new RectangleF(9.4f, 9.4f, 16, 16);
+        Bitmap bmp = new Bitmap(n, n, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(bmp))
+        using (SolidBrush yarn = new SolidBrush(c))
+        using (Pen dark = new Pen(Mix(c, Color.Black, .38f), 1.1f), light = new Pen(Mix(c, Color.White, .5f), 1.1f))
+        using (GraphicsPath clip = new GraphicsPath())
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            float at = Hot(Yarn, k) + .5f; // 像素中心
+            g.TranslateTransform(at, at); g.ScaleTransform(k, k);
+            g.FillEllipse(Brushes.White, RectangleF.Inflate(ball, 1.5f, 1.5f));
+            using (GraphicsPath t = YarnTail(1.5f)) g.FillPath(Brushes.White, t);
+            using (GraphicsPath t = YarnTail(0)) g.FillPath(yarn, t);
+            g.FillEllipse(yarn, ball);
+
+            // 兩個方向的線圈：先畫一組，再用一條同色的帶子蓋過去，畫上另一組
+            clip.AddEllipse(ball); g.SetClip(clip);
+            g.TranslateTransform(ball.X + ball.Width / 2, ball.Y + ball.Height / 2);
+            g.RotateTransform(48);
+            Wind(g, dark, -4.4f); Wind(g, dark, -1.2f); Wind(g, dark, 2); Wind(g, dark, 5.2f);
+            g.RotateTransform(-88);
+            using (Pen band = new Pen(c, 8.4f)) Wind(g, band, .6f);
+            Wind(g, dark, -3.6f); Wind(g, light, -1.5f); Wind(g, dark, .6f); Wind(g, light, 2.7f); Wind(g, dark, 4.8f);
+        }
+        return bmp;
+    }
+
+    static void Wind(Graphics g, Pen pen, float y) { g.DrawBezier(pen, -9.5f, y + 2.6f, -3, y - .9f, 3, y - .9f, 9.5f, y + 2.6f); }
+
+    // 線尾由球側往尖端漸細。grow 是白邊的寬度。
+    static GraphicsPath YarnTail(float grow)
+    {
+        const int N = 20;
+        PointF[] q = { new PointF(0, 0), new PointF(10.5f, 4.5f), new PointF(-5, 11.5f), new PointF(11, 17.5f) }, edge = new PointF[2 * N + 2];
+        for (int i = 0; i <= N; i++)
+        {
+            float t = i / (float)N, s = 1 - t, a = s * s * s, b = 3 * s * s * t, c = 3 * s * t * t, d = t * t * t;
+            float x = a * q[0].X + b * q[1].X + c * q[2].X + d * q[3].X, y = a * q[0].Y + b * q[1].Y + c * q[2].Y + d * q[3].Y;
+            float dx = s * s * (q[1].X - q[0].X) + 2 * s * t * (q[2].X - q[1].X) + t * t * (q[3].X - q[2].X);
+            float dy = s * s * (q[1].Y - q[0].Y) + 2 * s * t * (q[2].Y - q[1].Y) + t * t * (q[3].Y - q[2].Y);
+            float half = (.7f + .5f * Math.Min(1, t * 3) + grow) / (float)Math.Sqrt(dx * dx + dy * dy);
+            edge[i] = new PointF(x + dy * half, y - dx * half); edge[2 * N + 1 - i] = new PointF(x - dy * half, y + dx * half); // 和尖端的圓同為順時針，重疊處才不會變成洞
+        }
+        GraphicsPath p = new GraphicsPath(FillMode.Winding);
+        p.AddPolygon(edge); p.AddEllipse(-.7f - grow, -.7f - grow, 1.4f + 2 * grow, 1.4f + 2 * grow);
+        return p;
+    }
+    static Color Mix(Color a, Color b, float k) { return Color.FromArgb((int)(a.R + (b.R - a.R) * k), (int)(a.G + (b.G - a.G) * k), (int)(a.B + (b.B - a.B) * k)); }
 }
 
 // 只把一小段時間留給下一格，實際經過時間 = 已推進時間 + 餘額。
@@ -138,7 +212,7 @@ class Overlay : Form
     readonly string ini = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.ini");
     readonly Stopwatch clock = Stopwatch.StartNew();
     readonly FrameClock frames = new FrameClock();
-    int coat = 0, marker = 0; float size = 1; bool meowSound, clickSound = true, hideCapture; // marker: 0 圓點 1 腳印 2 原本的游標
+    int coat = 0, marker = 0; float size = 1; bool meowSound, clickSound = true, hideCapture; // marker: Pointer.Dot 等編號
     volatile bool on = true, busy, quit; bool down, swapped; int clicked, wheel; double last; long frame;
     IntPtr dc, dib, old; Bitmap surface; int bw, bh;
     readonly byte[] raw = new byte[128];
@@ -261,8 +335,8 @@ class Overlay : Form
     void ApplyPointer()
     {
         if (swapped) Pointer.Restore();
-        swapped = on && marker != 2;
-        if (swapped) Pointer.Apply(marker == 1, Native.ScaleOf(Native.MonitorFromPoint(new Native.PT(), 1)));
+        swapped = on && marker != Pointer.Original;
+        if (swapped) Pointer.Apply(marker, Native.ScaleOf(Native.MonitorFromPoint(new Native.PT(), 1)));
     }
     void OnDisplay(object s, EventArgs e) { ApplyPointer(); }
     void ApplyCapture()
@@ -284,8 +358,7 @@ class Overlay : Form
         m = new ToolStripMenuItem("大小"); it.Add(m);
         foreach (float z in new float[] { .6f, .8f, 1, 1.3f, 1.7f }) { float k = z; Add(m.DropDownItems, (int)Math.Round(z * 100) + "%", Math.Abs(size - z) < .01, delegate { size = k; }); }
         m = new ToolStripMenuItem("點擊標記"); it.Add(m);
-        string[] names = { "圓點", "腳印", "保留原本的游標" };
-        for (int i = 0; i < 3; i++) { int k = i; Add(m.DropDownItems, names[i], marker == i, delegate { marker = k; ApplyPointer(); }); }
+        foreach (int i in Pointer.Menu) { int k = i; Add(m.DropDownItems, Pointer.Names[i], marker == i, delegate { marker = k; ApplyPointer(); }); }
         Add(it, "點擊音效（貓掌拍擊）", clickSound, delegate { clickSound = !clickSound; audio.Play(clickSound && on ? Cue.Pat : Cue.Stop); });
         Add(it, "按音量鍵時發出喵聲", meowSound, delegate { meowSound = !meowSound; audio.Play(meowSound && on ? Cue.Meow : Cue.Stop); });
         Add(it, "不出現在截圖中", hideCapture, delegate { hideCapture = !hideCapture; ApplyCapture(); });
@@ -315,7 +388,7 @@ class Overlay : Form
         {
             string[] v = File.ReadAllText(ini).Split(',');
             coat = Math.Max(0, Math.Min(Coat.All.Length - 1, int.Parse(v[0]))); size = Math.Max(.4f, Math.Min(3, int.Parse(v[1]) / 100f));
-            marker = Math.Max(0, Math.Min(2, int.Parse(v[2]))); meowSound = v[3] == "1"; hideCapture = v[4].Trim() == "1";
+            marker = Math.Max(0, Math.Min(Pointer.Names.Length - 1, int.Parse(v[2]))); meowSound = v[3] == "1"; hideCapture = v[4].Trim() == "1";
             clickSound = ClickSoundEnabled(v);
         }
         catch (Exception) { } // 沒有設定檔或格式不對就用預設值
