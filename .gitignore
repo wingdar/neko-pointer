@@ -1,0 +1,12 @@
+# 組譯與測試產物
+*.exe
+/test-output/
+/dist/
+
+# 個人設定
+/settings.ini
+
+# 本機工作資料與舊版預覽圖（說明檔使用 docs/ 裡的版本）
+/output/
+/actions.gif
+/preview.png

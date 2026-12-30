@@ -1,0 +1,67 @@
+name: 組譯與發佈
+
+# 推送到 main 或開 PR：組譯並測試。推送 v 開頭的標籤：通過後另外建立 Release。
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 組譯
+        shell: cmd
+        run: call .\build.bat
+
+      - name: 測試
+        shell: pwsh
+        run: |
+          # 視窗程式不會自動等待，也不會回傳結束代碼，所以明確等它結束
+          $p = Start-Process .\NekoPointer.exe -ArgumentList '--test', 'test-output' -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(300000)) { $p.Kill(); throw '測試超過 5 分鐘沒有結束' }
+          if (Test-Path test-output\result.txt) { Get-Content test-output\result.txt -Encoding utf8 }
+          if ($p.ExitCode -ne 0) { throw "測試失敗，結束代碼 $($p.ExitCode)" }
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:GITHUB_SHA.Substring(0, 7) }
+          New-Item -ItemType Directory dist | Out-Null
+          $zip = "NekoPointer-$version.zip"
+          Compress-Archive NekoPointer.exe, README.md, LICENSE "dist\$zip"
+          $hash = (Get-FileHash "dist\$zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Set-Content dist\SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NekoPointer
+          path: dist
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: NekoPointer
+          path: dist
+
+      - name: 建立 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "NekoPointer $GITHUB_REF_NAME" --generate-notes --verify-tag
