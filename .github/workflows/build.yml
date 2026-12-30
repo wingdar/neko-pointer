@@ -40,7 +40,7 @@ jobs:
           $zip = "NekoPointer-$version.zip"
           Compress-Archive NekoPointer.exe, README.md, LICENSE "dist\$zip"
           $hash = (Get-FileHash "dist\$zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $zip" | Set-Content dist\SHA256SUMS.txt
+          "$hash  $zip`n" | Set-Content dist\SHA256SUMS.txt -NoNewline # 只用 LF，sha256sum -c 才讀得懂檔名
 
       - uses: actions/upload-artifact@v7
         with:
